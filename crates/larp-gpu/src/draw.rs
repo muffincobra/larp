@@ -5357,18 +5357,8 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            // (None where the program takes no entry so, with no look at
-            // each: most stages.)
-            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
-            let bytes: &[TableSlot] = if takes_slots { &built.bytes } else { &[] };
-            let viewed: Vec<(u32, ResourceType)> = bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            let mut viewed = Vec::new();
+            built.viewed_entries(table_plan.every_slot, &table_plan.slot_bits, reads, &mut viewed);
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -7240,6 +7230,43 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    /// Byte-addressed entries which this stage must see through views.
+    /// With no slot-only reads, do not visit the table's bytes or entries.
+    /// An empty slot bitset is sufficient for the skip; a nonempty all-zero
+    /// bitset still gives the same empty result through the regular filter.
+    fn viewed_entries(
+        &self,
+        every_slot: bool,
+        slot_bits: &[u64],
+        reads: Reads<'_>,
+        out: &mut Vec<(u32, ResourceType)>,
+    ) {
+        out.clear();
+        if !every_slot && slot_bits.is_empty() {
+            return;
+        }
+        out.extend(
+            self.bytes
+                .iter()
+                .filter(|&&k| {
+                    let slot = slot_bits
+                        .get(k as usize / 64)
+                        .is_some_and(|w| w & 1 << (k % 64) != 0);
+                    (every_slot || slot) && reads.has(u32::from(k))
+                })
+                .filter_map(|&k| {
+                    Some((
+                        u32::from(k),
+                        entry_kind(
+                            *self
+                                .entries
+                                .get(usize::from(*self.at.get(k as usize)?).checked_sub(1)?)?,
+                        ),
+                    ))
+                }),
+        );
+    }
+
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();
@@ -7882,6 +7909,110 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewed_entries_match_reference_at_bit_boundaries_and_keep_order() {
+        use crate::tablefill::{CBV, CLASS_SHIFT, SRV, UAV};
+        let slots = [0u16, 1, 63, 64, 127, 255];
+        let mut built = Built::default();
+        // Deliberately unsorted with a repeat: filtering must keep both.
+        built.bytes = vec![255, 64, 0, 127, 1, 63, 64];
+        built.at.resize(256, 0);
+        for (i, &slot) in slots.iter().enumerate() {
+            built.at[usize::from(slot)] = i as u16 + 1;
+            built
+                .entries
+                .push(u32::from(slot) | [SRV, UAV, CBV][i % 3] << CLASS_SHIFT);
+        }
+        let mut out = Vec::with_capacity(16);
+        let capacity = out.capacity();
+        for slot_mask in 0u32..64 {
+            let mut slot_bits = if slot_mask == 0 {
+                Vec::new()
+            } else {
+                vec![0u64; 4]
+            };
+            for (i, &slot) in slots.iter().enumerate() {
+                if slot_mask & (1 << i) != 0 {
+                    slot_bits[usize::from(slot) / 64] |= 1 << (slot % 64);
+                }
+            }
+            for read_mask in 0u32..64 {
+                let mut named = vec![None; 256];
+                let mut picks = Vec::new();
+                for (i, &slot) in slots.iter().enumerate() {
+                    if read_mask & (1 << i) != 0 {
+                        if i % 2 == 0 {
+                            named[usize::from(slot)] = Some(ResourceType::Srv);
+                        } else {
+                            picks.push(u32::from(slot));
+                        }
+                    }
+                }
+                let reads = Reads {
+                    named: &named,
+                    bits: &[],
+                    picks: &picks,
+                };
+                for every_slot in [false, true] {
+                    let expected: Vec<_> = built
+                        .bytes
+                        .iter()
+                        .filter_map(|&slot| {
+                            let i = slots.iter().position(|&s| s == slot).unwrap();
+                            (read_mask & (1 << i) != 0 && (every_slot || slot_mask & (1 << i) != 0))
+                                .then(|| {
+                                    (
+                                        u32::from(slot),
+                                        [ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv]
+                                            [i % 3],
+                                    )
+                                })
+                        })
+                        .collect();
+                    built.viewed_entries(every_slot, &slot_bits, reads, &mut out);
+                    assert_eq!(
+                        out, expected,
+                        "slot_mask={slot_mask}, read_mask={read_mask}, every={every_slot}"
+                    );
+                    assert_eq!(out.capacity(), capacity);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn viewed_entries_clear_scratch_and_handle_missing_entries() {
+        let built = Built {
+            bytes: vec![0, 1, 2, 64],
+            at: vec![0, 2, 1],
+            entries: vec![0],
+            ..Default::default()
+        };
+        let named = [Some(ResourceType::Srv); 65];
+        let reads = Reads {
+            named: &named,
+            bits: &[],
+            picks: &[2, 64],
+        };
+        let mut out = vec![(99, ResourceType::Uav)];
+        built.viewed_entries(true, &[], reads, &mut out);
+        assert_eq!(
+            out,
+            [(2, ResourceType::Srv)],
+            "missing, invalid and out-of-range entry mappings are skipped"
+        );
+        built.viewed_entries(false, &[], reads, &mut out);
+        assert!(
+            out.is_empty(),
+            "the fast skip must clear the previous bind's scratch"
+        );
+        built.viewed_entries(true, &[], reads, &mut out);
+        built.viewed_entries(false, &[0, 0], reads, &mut out);
+        assert!(out.is_empty(), "nonempty all-zero bitsets remain valid");
+        Built::default().viewed_entries(true, &[u64::MAX], reads, &mut out);
+        assert!(out.is_empty());
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
