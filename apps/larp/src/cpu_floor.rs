@@ -45,10 +45,20 @@ fn v2_lacks(leaf_1: u32, leaf_x1: u32) -> impl Iterator<Item = &'static str> {
     in_leaf(leaf_1, &NEEDED).chain(in_leaf(leaf_x1, &NEEDED_X1))
 }
 
-/// Ends the process with a message when the processor lacks one of
-/// [`NEEDED`] or [`NEEDED_X1`].
+/// Whether this build is compiled for x86-64-v2. `.cargo/config.toml` sets
+/// that for `x86_64-pc-windows-msvc` alone; another build (a baseline
+/// `windows-gnu` one, or one with its own `RUSTFLAGS`) runs on any x86-64
+/// processor, and [`check`] lets it.
+const BUILT_FOR_V2: bool = cfg!(all(target_feature = "sse4.2", target_feature = "popcnt"));
+
+/// In a build compiled for x86-64-v2 ([`BUILT_FOR_V2`]), ends the process
+/// with a message when the processor lacks one of [`NEEDED`] or
+/// [`NEEDED_X1`].
 #[inline(never)]
 pub fn check() {
+    if !BUILT_FOR_V2 {
+        return;
+    }
     use std::arch::x86_64::{__cpuid, __get_cpuid_max};
     let leaf_1 = __cpuid(1).ecx;
     let leaf_x1 = if __get_cpuid_max(0x8000_0000).0 >= 0x8000_0001 { __cpuid(0x8000_0001).ecx } else { 0 };
